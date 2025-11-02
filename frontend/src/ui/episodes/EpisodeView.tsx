@@ -102,6 +102,7 @@ export function EpisodeView({ episodeId }: EpisodeViewProps): JSX.Element {
   );
   const [selectedAudioId, setSelectedAudioId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [workflowStatus, setWorkflowStatus] = useState<WorkflowStatus | null>(null);
   const [overlay, setOverlay] = useState<{
     visible: boolean;
     step: string;
@@ -111,8 +112,44 @@ export function EpisodeView({ episodeId }: EpisodeViewProps): JSX.Element {
     step: '',
     progress: 0,
   });
-  const pollCancelRef = useRef<() => void>();
+  const ws = useRef<WebSocket | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [aiReview, setAiReview] = useState<{ transcriptId: string; body: string } | null>(null);
+
+  const handleGenerateTranscript = async () => {
+    console.log('handleGenerateTranscript: Starting transcript generation...');
+    const token =
+      typeof window !== 'undefined' ? localStorage.getItem('adminToken') : null;
+    setOverlay({ visible: true, step: 'Starting transcript generation…', progress: 5 });
+    setError(null);
+
+    try {
+      const response = await fetch(
+        `/api/episodes/${episodeId}/generate-transcript`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+        }
+      );
+      const payload = await response.json();
+      if (!payload.success) {
+        console.error('handleGenerateTranscript: API call failed', payload.error);
+        throw new Error(payload.error || 'Transcript generation failed');
+      }
+      console.log('handleGenerateTranscript: API call successful', payload.data);
+      await loadTranscripts();
+    } catch (generationError) {
+      console.error('Transcript generation failed:', generationError);
+      setError(
+        generationError instanceof Error
+          ? generationError.message
+          : 'Transcript generation failed'
+      );
+    }
+  };
 
   // FIX: Moved refreshAll up and wrapped in useCallback
   const refreshAll = useCallback(async () => {
@@ -121,7 +158,7 @@ export function EpisodeView({ episodeId }: EpisodeViewProps): JSX.Element {
     setError(null);
     try {
       console.log(`refreshAll: Fetching all data for episodeId: ${episodeId}`);
-      const [episodeData, transcriptData, audioData, guestData, availableData] =
+      const [episodeData, transcriptData, audioData, guestData, availableData, workflowStatusData] =
         await Promise.all([
           fetchJson<Episode>(`/api/episodes/${episodeId}`),
           fetchJson<TranscriptVersion[]>(
@@ -132,6 +169,7 @@ export function EpisodeView({ episodeId }: EpisodeViewProps): JSX.Element {
           ),
           fetchJson<GuestProfile[]>(`/api/episodes/${episodeId}/guests`),
           fetchJson<GuestProfile[]>(`/api/guest-profiles`),
+          fetchJson<WorkflowStatus>(`/api/episodes/${episodeId}/workflow-status`),
         ]);
       console.log('refreshAll: All data fetched successfully', {
         episodeData,
@@ -139,12 +177,14 @@ export function EpisodeView({ episodeId }: EpisodeViewProps): JSX.Element {
         audioData,
         guestData,
         availableData,
+        workflowStatusData,
       });
       setEpisode(episodeData);
       setTranscripts(transcriptData.sort((a, b) => b.version - a.version));
       setAudioVersions(audioData.sort((a, b) => b.version - a.version));
       setGuests(guestData);
       setAvailableGuests(availableData);
+      setWorkflowStatus(workflowStatusData);
     } catch (refreshError) {
       console.error('Failed to load episode view:', refreshError);
       setError(
@@ -159,16 +199,16 @@ export function EpisodeView({ episodeId }: EpisodeViewProps): JSX.Element {
   }, [episodeId]); // Added episodeId dependency
 
   useEffect(() => {
+    if (guests.length > 0 && transcripts.length === 0 && workflowStatus?.status === 'idle') {
+      triggerPodcastGeneration(episodeId, true);
+    }
+  }, [guests, transcripts, workflowStatus]);
+
+  useEffect(() => {
     console.log(
       'EpisodeView: Initial mount useEffect running. Calling refreshAll.'
     );
     void refreshAll();
-    return () => {
-      console.log(
-        'EpisodeView: Initial mount useEffect cleanup. Cancelling poll.'
-      );
-      pollCancelRef.current?.();
-    };
   }, [refreshAll]);
 
   useEffect(() => {
@@ -188,6 +228,40 @@ export function EpisodeView({ episodeId }: EpisodeViewProps): JSX.Element {
       setSelectedAudioId(audioVersions[0].id);
     }
   }, [audioVersions, selectedAudioId]);
+
+  useEffect(() => {
+    const wsUrl = new URL(`/api/episodes/${episodeId}/ws`, window.location.href);
+    wsUrl.protocol = wsUrl.protocol.replace('http', 'ws');
+    ws.current = new WebSocket(wsUrl.href);
+
+    ws.current.onopen = () => {
+      console.log('WebSocket connected');
+    };
+
+    ws.current.onmessage = (event) => {
+      const data = JSON.parse(event.data);
+      if (data.type === 'progress') {
+        setOverlay({
+          visible: true,
+          step: data.step,
+          progress: data.progress,
+        });
+      } else if (data.type === 'complete') {
+        setOverlay({ visible: false, step: '', progress: 0 });
+        refreshAll();
+      } else if (data.type === 'error') {
+        setOverlay({ visible: false, step: '', progress: 0 });
+        setError(data.error);
+      } else if (data.type === 'review_suggestion') {
+        setAiReview({ transcriptId: data.transcriptId, body: data.body });
+        setOverlay({ visible: false, step: '', progress: 0 });
+      }
+    };
+
+    return () => {
+      ws.current?.close();
+    };
+  }, [episodeId]);
 
   const selectedTranscript = useMemo(
     () => transcripts.find((item) => item.id === selectedTranscriptId) ?? null,
@@ -213,78 +287,12 @@ export function EpisodeView({ episodeId }: EpisodeViewProps): JSX.Element {
     description: `${new Date(item.created_at).toLocaleString()}`,
   }));
 
-  const startWorkflowPolling = () => {
-    console.log('startWorkflowPolling: Starting...');
-    pollCancelRef.current?.();
-    let active = true;
-
-    const poll = async () => {
-      console.log('startWorkflowPolling (poll): Polling workflow status...');
-      try {
-        const statusPayload = await fetch(
-          `/api/episodes/${episodeId}/workflow-status`
-        );
-        const statusData = await statusPayload.json();
-        if (statusData.success) {
-          const state = statusData.data as WorkflowStatus;
-          console.log('startWorkflowPolling (poll): Received status', state);
-          setOverlay({
-            visible: true,
-            step: state.currentStep ?? 'Processing…',
-            progress: state.progress ?? 0,
-          });
-
-          if (!active) {
-            console.log(
-              'startWorkflowPolling (poll): Polling is no longer active, ignoring status.'
-            );
-            return;
-          }
-
-          if (state.status === 'completed' || state.status === 'failed') {
-            console.log(
-              `startWorkflowPolling (poll): Workflow finished with status: ${state.status}`
-            );
-            active = false;
-            pollCancelRef.current?.();
-            pollCancelRef.current = undefined;
-            setOverlay((prev) => ({ ...prev, visible: false }));
-            if (state.status === 'failed' && state.error) {
-              console.error(
-                'startWorkflowPolling (poll): Workflow failed',
-                state.error
-              );
-              setError(state.error);
-            }
-          }
-        } else {
-          console.warn(
-            'startWorkflowPolling (poll): Fetch status was not successful',
-            statusData
-          );
-        }
-      } catch (statusError) {
-        console.error('Failed to poll workflow status:', statusError);
-      }
-    };
-
-    void poll();
-    const interval = setInterval(poll, 2500);
-    pollCancelRef.current = () => {
-      console.log('startWorkflowPolling: Cancelling poll interval.');
-      active = false;
-      clearInterval(interval);
-    };
-  };
-
   const handleGenerate = async () => {
     console.log('handleGenerate: Starting podcast generation...');
     const token =
       typeof window !== 'undefined' ? localStorage.getItem('adminToken') : null;
     setOverlay({ visible: true, step: 'Starting workflow…', progress: 5 });
     setError(null);
-    console.log('handleGenerate: Starting workflow polling.');
-    startWorkflowPolling();
 
     try {
       const response = await fetch(
@@ -303,21 +311,6 @@ export function EpisodeView({ episodeId }: EpisodeViewProps): JSX.Element {
         throw new Error(payload.error || 'Generation failed');
       }
       console.log('handleGenerate: API call successful', payload.data);
-
-      await Promise.all([loadTranscripts(), loadAudioVersions()]);
-      console.log('handleGenerate: Transcripts and audio versions reloaded.');
-      if (payload.data?.audio?.r2Url) {
-        setSelectedAudioId(payload.data.audioVersionId ?? null);
-        console.log(
-          `handleGenerate: Playing new audio ${payload.data.audio.r2Url}`
-        );
-        audioPlayer.playEpisode({
-          episodeId,
-          episodeTitle: episode?.title ?? 'Generated episode',
-          audioUrl: payload.data.audio.r2Url,
-          version: payload.data.transcriptVersion ?? 1,
-        });
-      }
     } catch (generationError) {
       console.error('Podcast generation failed:', generationError);
       setError(
@@ -325,11 +318,6 @@ export function EpisodeView({ episodeId }: EpisodeViewProps): JSX.Element {
           ? generationError.message
           : 'Generation failed'
       );
-    } finally {
-      console.log('handleGenerate: Generation flow finished. Cancelling poll.');
-      pollCancelRef.current?.();
-      pollCancelRef.current = undefined;
-      setOverlay((prev) => ({ ...prev, visible: false }));
     }
   };
 
@@ -424,8 +412,45 @@ export function EpisodeView({ episodeId }: EpisodeViewProps): JSX.Element {
       [created, ...prev].sort((a, b) => b.version - a.version)
     );
     setSelectedTranscriptId(created.id);
+    handleGenerate();
     return created;
   };
+
+  const handleAiReview = async (transcriptId: string) => {
+    console.log(`handleAiReview: Starting AI review for transcript ${transcriptId}...`);
+    const token =
+      typeof window !== 'undefined' ? localStorage.getItem('adminToken') : null;
+    setOverlay({ visible: true, step: 'Submitting for AI review…', progress: 5 });
+    setError(null);
+    try {
+      const response = await fetch(
+        `/api/episodes/${episodeId}/transcripts/${transcriptId}/review`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+        }
+      );
+      const payload = await response.json();
+      if (!payload.success) {
+        console.error('handleAiReview: API call failed', payload.error);
+        throw new Error(payload.error || 'AI review failed');
+      }
+      console.log('handleAiReview: API call successful', payload.data);
+      // The websocket will handle the rest of the UI updates
+    } catch (reviewError) {
+      console.error('AI review failed:', reviewError);
+      setError(
+        reviewError instanceof Error
+          ? reviewError.message
+          : 'AI review failed'
+      );
+      setOverlay({ visible: false, step: '', progress: 0 });
+    }
+  };
+
 
   const handleAddGuest = async (guestId: string) => {
     console.log(`handleAddGuest: Adding guest ${guestId}`);
@@ -532,13 +557,22 @@ export function EpisodeView({ episodeId }: EpisodeViewProps): JSX.Element {
                     episode.
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={handleGenerate}
-                  className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"
-                >
-                  Generate Demo Podcast
-                </button>
+                <div>
+                  <button
+                    type="button"
+                    onClick={handleGenerateTranscript}
+                    className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700 mr-2"
+                  >
+                    Generate Transcript
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleGenerate}
+                    className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"
+                  >
+                    Generate Demo Podcast
+                  </button>
+                </div>
               </div>
               <div className="grid gap-4 md:grid-cols-2">
                 <VersionSelector
@@ -602,9 +636,18 @@ export function EpisodeView({ episodeId }: EpisodeViewProps): JSX.Element {
 
             <TranscriptEditor
               transcript={selectedTranscript}
-              loading={loading}
+              loading={workflowStatus?.status === 'generating_transcript'}
               onAutosave={handleTranscriptAutosave}
               onCreateVersion={handleCreateTranscriptVersion}
+              onAiReview={handleAiReview}
+              aiSuggestion={selectedTranscriptId === aiReview?.transcriptId ? aiReview.body : null}
+              onAcceptAiSuggestion={(body) => {
+                if (selectedTranscript) {
+                  handleTranscriptAutosave(selectedTranscript.id, body);
+                }
+                setAiReview(null);
+              }}
+              onRejectAiSuggestion={() => setAiReview(null)}
             />
           </div>
 

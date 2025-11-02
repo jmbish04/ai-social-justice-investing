@@ -19,7 +19,7 @@ import pairingsData from './data/pairings.json';
 
 // Export Durable Objects for Cloudflare Workers
 export { ChatCoordinatorDO } from './do/ChatCoordinatorDO';
-export { EpisodeActor } from './actors/EpisodeActor';
+export { EpisodeActor } from './api/episodeActor';
 
 // Create Hono app with type-safe bindings
 const app = new Hono<{ Bindings: Bindings }>();
@@ -37,6 +37,15 @@ app.get('/health', (c) => {
     environment: c.env.ENVIRONMENT || 'unknown'
   });
 });
+
+// WebSocket route
+app.get('/api/episodes/:id/ws', async (c) => {
+  const episodeId = c.req.param('id');
+  const id = c.env.EPISODE_ACTOR.idFromName(episodeId);
+  const stub = c.env.EPISODE_ACTOR.get(id);
+  return stub.fetch(c.req.raw);
+});
+
 
 // HTML Page Routes
 app.get('/', (c) => {

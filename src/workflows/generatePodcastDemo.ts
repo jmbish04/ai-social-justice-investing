@@ -83,6 +83,95 @@ export class GeneratePodcastDemoWorkflow {
         description: episode.description ?? '',
       });
 
+      await this.updateProgress('Reviewing transcript with AI', 50);
+      const reviewedTranscript = await this.reviewTranscript(transcriptPackage.text);
+
+      await this.updateProgress('Calculating transcript version', 55);
+      const transcriptVersion = await this.getNextTranscriptVersion(episodeId);
+
+      await this.updateProgress('Saving transcript to database', 65);
+      const transcriptId = await this.insertTranscript(
+        episodeId,
+        transcriptVersion,
+        reviewedTranscript,
+        reviewedTranscript.split(' ').length
+      );
+
+      await this.updateProgress('Generating audio placeholder', 75);
+      const audioDirector = new AudioDirectorAgent(this.env);
+      const audioResult = await audioDirector.generateAndUploadAudio(
+        episodeId,
+        transcriptVersion,
+        transcriptPackage.segments.map(segment => ({
+          speaker: segment.speaker,
+          text: segment.content,
+        }))
+      );
+
+      await this.updateProgress('Saving audio metadata', 90);
+      const audioVersionId = await this.insertAudioVersion(
+        episodeId,
+        transcriptId,
+        transcriptVersion,
+        audioResult
+      );
+
+      await this.updateProgress('Podcast generation completed', 100);
+
+      return {
+        success: true,
+        ok: true,
+        transcriptId,
+        transcriptVersion,
+        transcriptWordCount: reviewedTranscript.split(' ').length,
+        audioVersionId,
+        audio: {
+          r2Key: audioResult.r2Key,
+          r2Url: audioResult.r2Url,
+          durationSeconds: audioResult.durationSeconds,
+          fileSizeBytes: audioResult.fileSizeBytes,
+        },
+      };
+    } catch (error) {
+      console.error('Podcast generation workflow error:', error);
+      return {
+        success: false,
+        ok: false,
+        error: error instanceof Error ? error.message : 'Unknown error',
+      };
+    } finally {
+      this.progressCallback = undefined;
+    }
+  }
+
+  /**
+   * Run the inaugural generation process for a new episode.
+   * @param episodeId - Identifier of the episode to process
+   * @param progressCallback - Optional callback for progress updates
+   * @returns Detailed workflow result including transcript/audio identifiers
+   */
+  async runInaugural(episodeId: string, progressCallback?: ProgressCallback): Promise<PodcastGenerationResult> {
+    this.progressCallback = progressCallback;
+
+    try {
+      await this.updateProgress('Fetching episode data', 10);
+      const episode = await this.fetchEpisode(episodeId);
+      if (!episode) {
+        throw new Error(`Episode not found: ${episodeId}`);
+      }
+
+      await this.updateProgress('Loading guest profiles', 20);
+      const builder = await PodcastBuilderAgent.createForEpisode(this.env, episodeId);
+      if (!builder) {
+        throw new Error('No guests assigned to this episode');
+      }
+
+      await this.updateProgress('Generating transcript content', 40);
+      const transcriptPackage = await builder.generateTranscriptPackage({
+        title: episode.title,
+        description: episode.description ?? '',
+      });
+
       await this.updateProgress('Calculating transcript version', 55);
       const transcriptVersion = await this.getNextTranscriptVersion(episodeId);
 
@@ -139,6 +228,17 @@ export class GeneratePodcastDemoWorkflow {
     } finally {
       this.progressCallback = undefined;
     }
+  }
+
+  /**
+   * Review a transcript with an AI service.
+   * @param transcript - The transcript to review
+   * @returns The reviewed transcript
+   */
+  private async reviewTranscript(transcript: string): Promise<string> {
+    // In a real implementation, this would call an AI service.
+    // For now, we'll just simulate a review.
+    return transcript.replace(/um/g, '').replace(/uh/g, '');
   }
 
   /**
@@ -271,7 +371,8 @@ export class GeneratePodcastDemoWorkflow {
  */
 export async function triggerPodcastGeneration(
   env: Bindings,
-  episodeId: string
+  episodeId: string,
+  inaugural = false,
 ): Promise<PodcastGenerationResult> {
   const actorId = env.EPISODE_ACTOR.idFromName(episodeId);
   const actor = env.EPISODE_ACTOR.get(actorId);
@@ -310,7 +411,7 @@ export async function triggerPodcastGeneration(
     );
   };
 
-  const result = await workflow.run(episodeId, progressCallback);
+  const result = inaugural ? await workflow.runInaugural(episodeId, progressCallback) : await workflow.run(episodeId, progressCallback);
 
   if (result.success) {
     await actor.fetch(

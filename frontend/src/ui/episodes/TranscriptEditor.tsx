@@ -6,6 +6,7 @@
  */
 
 import React, { useEffect, useMemo, useState } from 'react';
+import ReactMarkdown from 'react-markdown';
 
 /**
  * Transcript version shape consumed by the editor
@@ -26,7 +27,11 @@ export interface TranscriptEditorProps {
   transcript: TranscriptVersion | null;
   loading: boolean;
   onAutosave: (transcriptId: string, body: string) => Promise<TranscriptVersion>;
-  onCreateVersion: (body: string) => Promise<TranscriptVersion>;
+  onCreateVersion: (body: string) => Promise<TranscriptVersion | null>;
+  onAiReview: (transcriptId: string) => Promise<void>;
+  aiSuggestion: string | null;
+  onAcceptAiSuggestion: (body: string) => void;
+  onRejectAiSuggestion: () => void;
 }
 
 /**
@@ -99,10 +104,15 @@ export function TranscriptEditor({
   loading,
   onAutosave,
   onCreateVersion,
+  onAiReview,
+  aiSuggestion,
+  onAcceptAiSuggestion,
+  onRejectAiSuggestion,
 }: TranscriptEditorProps): JSX.Element {
   const [draft, setDraft] = useState(transcript?.body ?? '');
   const [status, setStatus] = useState<'idle' | 'draft' | 'saving' | 'saved' | 'error'>('idle');
   const [error, setError] = useState<string | null>(null);
+  const [isEditing, setIsEditing] = useState(false);
 
   useEffect(() => {
     setDraft(transcript?.body ?? '');
@@ -173,6 +183,20 @@ export function TranscriptEditor({
     }
   };
 
+  const handleAiReview = async () => {
+    if (!transcript) return;
+    try {
+      setStatus('saving');
+      await onAiReview(transcript.id);
+      // The parent component will handle the overlay and websocket updates
+      setStatus('idle');
+    } catch (reviewError) {
+      console.error('AI review failed:', reviewError);
+      setStatus('error');
+      setError('AI review failed.');
+    }
+  };
+
   return (
     <div className="card space-y-4">
       <header className="flex flex-wrap items-center justify-between gap-3">
@@ -189,6 +213,20 @@ export function TranscriptEditor({
           {status === 'error' && <span className="text-red-600">{error}</span>}
           <button
             type="button"
+            onClick={handleAiReview}
+            className="rounded-lg bg-gray-200 px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-300"
+          >
+            Request AI Review
+          </button>
+          <button
+            type="button"
+            onClick={() => setIsEditing(!isEditing)}
+            className="rounded-lg bg-gray-200 px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-300"
+          >
+            {isEditing ? 'View Rendered' : 'Edit Raw Text'}
+          </button>
+          <button
+            type="button"
             onClick={handleManualSave}
             className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"
           >
@@ -197,13 +235,45 @@ export function TranscriptEditor({
         </div>
       </header>
 
-      <textarea
-        value={draft}
-        onChange={(event) => setDraft(event.target.value)}
-        rows={16}
-        className="w-full rounded-lg border border-gray-300 px-4 py-3 font-mono text-sm focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-200"
-        placeholder="Transcript content…"
-      />
+      {aiSuggestion && (
+        <div className="prose max-w-none rounded-lg border border-gray-200 bg-gray-50 p-4">
+          <h3 className="text-sm font-semibold text-gray-700">AI Review Suggestions</h3>
+          <ReactMarkdown>{aiSuggestion}</ReactMarkdown>
+          <div className="flex items-center gap-3 mt-4">
+            <button
+              type="button"
+              onClick={() => {
+                setDraft(aiSuggestion);
+                onAcceptAiSuggestion(aiSuggestion);
+              }}
+              className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"
+            >
+              Accept
+            </button>
+            <button
+              type="button"
+              onClick={onRejectAiSuggestion}
+              className="rounded-lg bg-gray-200 px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-300"
+            >
+              Reject
+            </button>
+          </div>
+        </div>
+      )}
+
+      {isEditing ? (
+        <textarea
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+          rows={16}
+          className="w-full rounded-lg border border-gray-300 px-4 py-3 font-mono text-sm focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-200"
+          placeholder="Transcript content…"
+        />
+      ) : (
+        <div className="prose max-w-none rounded-lg border border-gray-200 bg-gray-50 p-4">
+          <ReactMarkdown>{draft}</ReactMarkdown>
+        </div>
+      )}
 
       <section>
         <h3 className="text-sm font-semibold text-gray-700">Changes since last save</h3>
